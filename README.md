@@ -1,101 +1,104 @@
-# 🛠️ Script Automatisé de Mise à Jour Proxmox : `update-proxmox.sh`
+# update-proxmox
 
-## 🎯 Objectif
+Met à jour le nœud Proxmox VE, ses conteneurs LXC et, en option, ses VMs Linux, puis envoie un rapport par email et/ou Telegram.
 
-Ce script Bash permet de :
-- Mettre à jour le **nœud Proxmox VE**
-- Mettre à jour tous les **conteneurs LXC actifs** (avec gestion des exclus)
-- Simuler la mise à jour des **VMs** (à compléter avec SSH)
-- Envoyer un **rapport par email (s-nail)** et une **notification Telegram**
-- Journaliser toutes les actions dans un log dédié
+- Nœud : `apt-get dist-upgrade`, requis par Proxmox VE.
+- Conteneurs et VMs : `apt`, `apk` (Alpine) ou `dnf`, détecté automatiquement.
+- VMs : par clé SSH. L'agent QEMU doit être installé et activé. Les VMs Windows sont ignorées.
+- Le rapport liste les échecs, les éléments ignorés et les redémarrages nécessaires. Le script ne redémarre jamais rien.
 
----
+Testé sur Proxmox VE avec Debian 13 (trixie) : nœud et conteneurs LXC. La mise à jour des VMs n'a été testée qu'en simulation.
 
-## ⚙️ Fonctionnalités
+## Installation
 
-- Mise à jour silencieuse avec `apt` (sans interaction)
-- Rotation automatique des logs (conservation 7 jours)
-- Détection automatique de la version de l’OS
-- Mise à jour conditionnelle des conteneurs
-- Simulation de traitement des VMs
-- Notification :
-  - 📧 par email (`s-nail` via SMTP)
-  - 📲 via Telegram (bot)
-
----
-
-## ✅ Prérequis
-
-### Paquets nécessaires :
-```bash
-sudo apt install s-nail curl jq sshpass netcat
-```
-
-### Accès :
-- Script à lancer en root (`sudo`)
-- Accès root ou autorisations suffisantes pour Proxmox (`pct`, `qm`, etc.)
-
----
-
-## 🔐 Paramètres à configurer dans le script
+En root, sur le nœud :
 
 ```bash
-SMTP_SERVER="smtp.gmail.com"
-SMTP_PORT=587
-SMTP_USER="votre.email@gmail.com"
-SMTP_PASS="le_mot_de_passe_d_application"
-EMAIL_TO="destinataire@email.com"
-EMAIL_FROM="votre.email@gmail.com"
-
-TELEGRAM_TOKEN="123456789:ABC...XYZ"
-TELEGRAM_CHAT_ID="12345678"
-IGNORED_CONTAINERS=(210 105 108)
+apt install git curl jq
+git clone https://github.com/rto54/update-proxmox /root/update-proxmox
+cd /root/update-proxmox
+install -m 755 update-proxmox.sh /usr/local/sbin/update-proxmox.sh
+install -m 600 update-proxmox.conf.example /etc/update-proxmox.conf
+nano /etc/update-proxmox.conf
 ```
 
----
+Dans un cluster, installer le script sur chaque nœud : il ne traite que les invités du nœud local.
 
-## 🕒 Automatisation (cron)
+## VMs (option)
 
-Exécution chaque dimanche à 4h :
-
-```cron
-0 4 * * 0 /usr/local/bin/update-proxmox.sh >> /var/log/proxmox-update/cron.log 2>&1
+```bash
+ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519   # si la clé n'existe pas, sans phrase secrète
+ssh-copy-id -i /root/.ssh/id_ed25519.pub root@IP_DE_LA_VM
 ```
 
----
+Puis `UPDATE_VMS="yes"` dans la configuration.
 
-## 🧪 Simulation VM
+## Utilisation
 
-La mise à jour des VMs est **actuellement simulée**. Tu peux étendre le script pour :
-- Se connecter via SSH avec `sshpass`
-- Lancer `apt update && upgrade` à distance
+```bash
+update-proxmox.sh --dry-run      # liste ce qui serait traité et teste les accès SSH
+update-proxmox.sh --test-notif   # teste l'email et Telegram
+update-proxmox.sh                # mise à jour réelle
+```
 
----
+Lancer la mise à jour manuelle dans `tmux` ou `screen` : une coupure SSH pourrait interrompre `apt`. L'écran reste muet pendant les mises à jour, le détail va dans le log :
 
-## 🪪 Exemple de sortie
+```bash
+tail -f "$(ls -t /var/log/proxmox-update/update-*.log | head -1)"
+```
+
+Exemple de rapport :
 
 ```text
-Résumé de la mise à jour Proxmox :
-- Version OS : Debian GNU/Linux 12 (bookworm)
-- Conteneurs mis à jour : 4
-- Conteneurs ignorés : 2
-- Conteneurs non démarrés : 1
-- VMs mises à jour (simulation) : 3
+Mise à jour Proxmox pve3 : OK
+
+Redémarrage nécessaire (2) :
+- Nœud pve3 (noyau 7.0.14-36-pve, installé 7.0.14-37-pve)
+- CT 102
+
+Mis à jour (3) :
+- Nœud pve3
+- CT 102
+- CT 103
 ```
 
----
+Code retour : 0 si tout est bon, 1 en cas d'échec, 2 si le script n'a pas pu démarrer.
 
-## 📁 Emplacement recommandé
+## Planification
+
+`crontab -e` en root, le dimanche à 4 h. Dans un cluster, décaler l'heure sur chaque nœud.
+
+```cron
+0 4 * * 0 /usr/local/sbin/update-proxmox.sh >/dev/null
+```
+
+Un log par exécution est créé dans `/var/log/proxmox-update`, conservé 30 jours.
+
+Configurer au moins une notification : sans elle, un échec ou un redémarrage nécessaire passe inaperçu.
+
+## Après la mise à jour
+
+Redémarrer le nœud redémarre aussi ses conteneurs. Avant de le faire :
+
+- En cluster, vérifier le quorum (`pvecm status`) et traiter un seul nœud à la fois.
+- Vérifier que les conteneurs et VMs ont `onboot: 1`, sinon ils resteront arrêtés.
+
+Le script ne fait ni snapshot ni sauvegarde : le planifier après les sauvegardes.
+
+## Dépannage
+
+| Message | Cause probable |
+|---|---|
+| `Nœud … : apt a échoué` | Voir le log. Sans abonnement, le dépôt `enterprise` renvoie une erreur 401 : utiliser `pve-no-subscription`. |
+| `CT … : code 100` | `apt` a échoué dans le conteneur (dépôt, réseau, paquet cassé). Voir le log. |
+| `gestionnaire de paquets non géré` | Ni `apt`, ni `apk`, ni `dnf` dans l'invité. |
+| `IP inconnue` | Agent QEMU absent ou désactivé dans la VM. |
+| `SSH ou sudo refusé` | Clé non installée, ou `sudo` demande un mot de passe. Home Assistant OS : l'ajouter à `IGNORED_VMS`. |
+| `droits trop ouverts` | `chmod 600 /etc/update-proxmox.conf` |
+
+## Mettre à jour le script
 
 ```bash
-sudo cp update-proxmox.sh /usr/local/bin/update-proxmox.sh
-sudo chmod +x /usr/local/bin/update-proxmox.sh
+cd /root/update-proxmox && git pull
+install -m 755 update-proxmox.sh /usr/local/sbin/update-proxmox.sh
 ```
-
----
-
-## 👤 Auteur
-
-- Auteur : rto54
-- Date : Juillet 2025
-- Licence : usage privé / libre
