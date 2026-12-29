@@ -5,6 +5,7 @@ Met à jour le nœud Proxmox VE, ses conteneurs LXC et, en option, ses VMs Linux
 - Nœud : `apt-get dist-upgrade`, requis par Proxmox VE.
 - Conteneurs et VMs : `apt`, `apk` (Alpine) ou `dnf`, détecté automatiquement.
 - VMs : par clé SSH. L'agent QEMU doit être installé et activé. Les VMs Windows sont ignorées.
+- Chaque conteneur et VM apparaît avec son nom et son IPv4, si elle est connue. Pour une VM, il faut l'agent QEMU ou une IP fixe cloud-init.
 - Le rapport liste les échecs, les éléments ignorés et les redémarrages nécessaires. Le script ne redémarre jamais rien.
 
 Testé sur Proxmox VE avec Debian 13 (trixie) : nœud et conteneurs LXC. La mise à jour des VMs n'a été testée qu'en simulation.
@@ -54,12 +55,15 @@ Mise à jour Proxmox pve3 : OK
 
 Redémarrage nécessaire (2) :
 - Nœud pve3 (noyau 7.0.14-36-pve, installé 7.0.14-37-pve)
-- CT 102
+- CT 102 (web, 192.168.1.12)
 
 Mis à jour (3) :
 - Nœud pve3
-- CT 102
-- CT 103
+- CT 102 (web, 192.168.1.12)
+- CT 103 (dns, 192.168.1.13)
+
+Ignorés (1) :
+- VM 200 (win-ad, 192.168.1.20) : mise à jour des VMs désactivée
 ```
 
 Code retour : 0 si tout est bon, 1 en cas d'échec, 2 si le script n'a pas pu démarrer.

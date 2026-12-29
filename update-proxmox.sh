@@ -81,6 +81,16 @@ in_list() {
     return 1
 }
 
+# Étiquette d'un invité : "CT 102 (nom, 192.168.1.10)", sans l'IP si elle est inconnue
+label() {
+    local kind_id=$1 name=$2 ip=$3 info
+    info="$name${name:+${ip:+, }}$ip"
+    printf '%s' "$kind_id${info:+ ($info)}"
+}
+
+# IPv4 fixe déclarée dans une config Proxmox (net0 d'un CT, ipconfig0 d'une VM cloud-init)
+config_ip() { grep -E '^(net|ipconfig)[0-9]+:' | grep -oE '\bip=[0-9]+(\.[0-9]+){3}' | head -n 1 | cut -d= -f2; }
+
 # === SCRIPT EXÉCUTÉ DANS LES CONTENEURS ET LES VMs (sh POSIX) ===
 # Codes : 90 = gestionnaire de paquets non géré
 GUEST_SCRIPT=$(cat <<'GUEST'
@@ -147,11 +157,25 @@ update_node() {
 }
 
 # === CONTENEURS ===
+# Lit l'IPv4 dans l'espace réseau du conteneur avec la commande ip du nœud :
+# indépendant de la distribution. Repli sur l'IP fixe de la config.
+ct_ip() {
+    local pid ip=""
+    pid=$(lxc-info -n "$1" -pH 2>/dev/null)
+    if [[ $pid =~ ^[0-9]+$ ]]; then
+        ip=$(nsenter -t "$pid" -n ip -4 -o addr show scope global 2>/dev/null |
+             awk '$2 !~ /^(docker|br-|veth|virbr|tun|wg|tailscale)/ && !n++ {sub("/.*", "", $4); print $4}')
+    fi
+    [[ -n $ip ]] || ip=$(pct config "$1" 2>/dev/null | config_ip)
+    printf '%s' "$ip"
+}
+
 update_containers() {
     local list ctid name rc
     if ! list=$(pct list 2>>"$LOGFILE"); then fail "Conteneurs" "pct list a échoué"; return; fi
     for ctid in $(awk 'NR>1 {print $1}' <<< "$list"); do
-        name="CT $ctid"
+        # Le nom est la dernière colonne : la colonne Lock est souvent vide
+        name=$(label "CT $ctid" "$(awk -v id="$ctid" '$1 == id {print $NF}' <<< "$list")" "$(ct_ip "$ctid")")
         if in_list "$ctid" "${IGNORED_CONTAINERS[@]}"; then skip "$name" "exclu"; continue; fi
         if [[ $(pct status "$ctid" 2>>"$LOGFILE") != *running* ]]; then skip "$name" "arrêté"; continue; fi
         if [[ $MODE == dry ]]; then log "SIMUL   $name serait mis à jour"; continue; fi
@@ -171,22 +195,28 @@ vm_ip() {
 }
 
 update_vms() {
-    local list vmid name ip rc remote ostype ssh_cmd
-    [[ $UPDATE_VMS == yes ]] || { log "VMs : désactivé (UPDATE_VMS)"; return; }
-    command -v jq >/dev/null || { fail "VMs" "jq n'est pas installé"; return; }
-    [[ -r $VM_SSH_KEY ]] || { fail "VMs" "clé SSH introuvable : $VM_SSH_KEY"; return; }
+    local list vmid name ip rc remote ostype config running ssh_cmd
+    if [[ $UPDATE_VMS == yes ]]; then
+        command -v jq >/dev/null || { fail "VMs" "jq n'est pas installé"; return; }
+        [[ -r $VM_SSH_KEY ]] || { fail "VMs" "clé SSH introuvable : $VM_SSH_KEY"; return; }
+    fi
     if ! list=$(qm list 2>>"$LOGFILE"); then fail "VMs" "qm list a échoué"; return; fi
 
     remote="sh -s"
     [[ $VM_SSH_USER == root ]] || remote="sudo -n sh -s"
 
     for vmid in $(awk 'NR>1 {print $1}' <<< "$list"); do
-        name="VM $vmid"
+        running=no; ip=""
+        [[ $(qm status "$vmid" 2>>"$LOGFILE") != *running* ]] || running=yes
+        config=$(qm config "$vmid" 2>>"$LOGFILE")
+        [[ $running == no ]] || ip=$(vm_ip "$vmid")
+        name=$(label "VM $vmid" "$(awk -v id="$vmid" '$1 == id {print $2}' <<< "$list")" \
+                     "${ip:-$(config_ip <<< "$config")}")
+        if [[ $UPDATE_VMS != yes ]]; then skip "$name" "mise à jour des VMs désactivée"; continue; fi
         if in_list "$vmid" "${IGNORED_VMS[@]}"; then skip "$name" "exclue"; continue; fi
-        if [[ $(qm status "$vmid" 2>>"$LOGFILE") != *running* ]]; then skip "$name" "arrêtée"; continue; fi
-        ostype=$(qm config "$vmid" 2>>"$LOGFILE" | awk '/^ostype:/ {print $2}')
+        if [[ $running == no ]]; then skip "$name" "arrêtée"; continue; fi
+        ostype=$(awk '/^ostype:/ {print $2}' <<< "$config")
         if [[ $ostype == w* ]]; then skip "$name" "Windows"; continue; fi
-        ip=$(vm_ip "$vmid")
         if [[ -z $ip ]]; then skip "$name" "IP inconnue (agent QEMU absent ?)"; continue; fi
 
         # HostKeyAlias : la clé d'hôte est liée au VMID, pas à une IP qui peut changer
@@ -198,9 +228,9 @@ update_vms() {
         if ! "${ssh_cmd[@]}" "${remote/sh -s/true}" </dev/null >> "$LOGFILE" 2>&1; then
             fail "$name" "SSH ou sudo refusé ($VM_SSH_USER@$ip)"; continue
         fi
-        if [[ $MODE == dry ]]; then log "SIMUL   $name ($ip) serait mise à jour, SSH OK"; continue; fi
+        if [[ $MODE == dry ]]; then log "SIMUL   $name serait mise à jour, SSH OK"; continue; fi
 
-        log "Mise à jour : $name ($ip)"
+        log "Mise à jour : $name"
         "${ssh_cmd[@]}" "$remote" <<< "$GUEST_SCRIPT" > "$TMP/out" 2>&1
         rc=$?
         guest_result "$name" "$rc" "$TMP/out"
