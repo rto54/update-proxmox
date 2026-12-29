@@ -1,108 +1,283 @@
 #!/bin/bash
 #
-# Script : update-proxmox.sh
-# Objectif : Mettre à jour automatiquement le nœud Proxmox, les conteneurs LXC et les VMs.
-#            Envoie un rapport par email avec les logs en pièce jointe et une notification Telegram.
-# Auteur : rto54
-# Date : 2025-07-02
-# Dépendances : s-nail, curl, Proxmox VE, jq, sshpass
-# Usage : sudo /usr/local/bin/update-proxmox.sh
+# update-proxmox.sh : met à jour le nœud Proxmox VE, ses conteneurs LXC et,
+#                     en option, ses VMs Linux par SSH (clé).
+#                     Envoie un rapport par email et/ou Telegram.
+# Auteur      : rto54
+# Dépendances : curl ; jq et un accès SSH par clé si UPDATE_VMS="yes"
+# Config      : /etc/update-proxmox.conf (root, chmod 600)
 #
+# Usage : update-proxmox.sh [--dry-run | --test-notif | --help]
+# Code retour : 0 = tout est bon, 1 = au moins un échec, 2 = erreur de lancement
 
-# === CONFIGURATION ===
-IGNORED_CONTAINERS=(210 105 108)
+set -uo pipefail
+# cron ne fournit que /usr/bin:/bin, or pct et qm sont dans /usr/sbin
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+umask 077
+
+# === VALEURS PAR DÉFAUT (à surcharger dans le fichier de config) ===
+CONFIG="${UPDATE_PROXMOX_CONF:-/etc/update-proxmox.conf}"
+UPDATE_NODE="yes"
+UPDATE_VMS="no"
+IGNORED_CONTAINERS=()
+IGNORED_VMS=()
+VM_SSH_USER="root"
+VM_SSH_PORT=22
+VM_SSH_KEY="/root/.ssh/id_ed25519"
 LOG_DIR="/var/log/proxmox-update"
-LOGFILE="$LOG_DIR/update.log"
-ARCHIVE_DIR="$LOG_DIR/archive"
+LOG_RETENTION_DAYS=30
+SMTP_SERVER=""; SMTP_PORT=587; SMTP_USER=""; SMTP_PASS=""
+EMAIL_FROM=""; EMAIL_TO=""
+TELEGRAM_TOKEN=""; TELEGRAM_CHAT_ID=""
 
-SMTP_SERVER="smtp.gmail.com"
-SMTP_PORT=587
-SMTP_USER="votre.email@gmail.com"
-SMTP_PASS="le_mot_de_passe_d_application"
-EMAIL_TO="votre.email@gmail.com"
-EMAIL_FROM="votre.email@gmail.com"
+die() { echo "ERREUR : $*" >&2; exit 2; }
 
-TELEGRAM_TOKEN="your_telegram_bot_token"
-TELEGRAM_CHAT_ID="your_chat_id"
+# === OPTIONS ===
+MODE="run"
+case "${1:-}" in
+    "") ;;
+    --dry-run)    MODE="dry" ;;
+    --test-notif) MODE="notif" ;;
+    -h|--help)    sed -n '3,12s/^# \{0,1\}//p' "$0"; exit 0 ;;
+    *) die "option inconnue : $1 (voir --help)" ;;
+esac
 
-# === PRÉPARATION LOGS ===
-mkdir -p "$LOG_DIR" "$ARCHIVE_DIR"
-find "$LOG_DIR" -type f -name "*.log" -mtime +7 -exec rm {} \;
+[[ $EUID -eq 0 ]] || die "à lancer en root."
 
-log() {
-    echo "[$(date '+%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOGFILE"
+# === CONFIG ===
+if [[ -f $CONFIG ]]; then
+    # Le fichier est exécuté en root et contient des secrets
+    [[ $(stat -c %u "$CONFIG") == 0 ]] || die "$CONFIG doit appartenir à root."
+    [[ $(stat -c %a "$CONFIG") =~ 00$ ]] || die "droits trop ouverts : chmod 600 $CONFIG"
+    # shellcheck source=/dev/null
+    source "$CONFIG" || die "$CONFIG est invalide."
+else
+    echo "Avertissement : $CONFIG absent, valeurs par défaut utilisées." >&2
+fi
+
+# === VERROU, LOGS ===
+exec 9>/run/lock/update-proxmox.lock || die "verrou impossible à créer."
+flock -n 9 || die "une autre exécution est déjà en cours."
+
+mkdir -p "$LOG_DIR" || die "impossible de créer $LOG_DIR."
+LOGFILE="$LOG_DIR/update-$(date +%Y%m%d-%H%M%S).log"
+touch "$LOGFILE" || die "impossible d'écrire dans $LOG_DIR."
+find "$LOG_DIR" -maxdepth 1 -type f -name 'update-*.log' -mtime +"$LOG_RETENTION_DAYS" -delete
+
+TMP=$(mktemp -d) || die "mktemp a échoué."
+trap 'rm -rf "$TMP"' EXIT
+
+log() { echo "[$(date '+%F %T')] $*" | tee -a "$LOGFILE"; }
+
+# === SUIVI ===
+OK=(); FAILED=(); SKIPPED=(); REBOOT=()
+ok()   { OK+=("$1");         log "OK      $1"; }
+fail() { FAILED+=("$1 : $2"); log "ÉCHEC   $1 : $2"; }
+skip() { SKIPPED+=("$1 : $2"); log "IGNORÉ  $1 : $2"; }
+
+in_list() {
+    local needle=$1 item; shift
+    for item in "$@"; do [[ $item == "$needle" ]] && return 0; done
+    return 1
 }
 
-log ""
-log "Début des mises à jour."
-
-# === INFOS SYSTÈME ===
-OS_VERSION=$(lsb_release -d 2>/dev/null | cut -f2- | xargs)
-if [ -z "$OS_VERSION" ]; then
-    OS_VERSION=$(grep PRETTY_NAME /etc/os-release | cut -d= -f2- | tr -d '"')
+# === SCRIPT EXÉCUTÉ DANS LES CONTENEURS ET LES VMs (sh POSIX) ===
+# Codes : 90 = gestionnaire de paquets non géré
+GUEST_SCRIPT=$(cat <<'GUEST'
+{
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C
+if command -v apt-get >/dev/null 2>&1; then
+    action="upgrade --with-new-pkgs"
+    # Proxmox Backup Server et Mail Gateway exigent dist-upgrade
+    if [ -d /etc/proxmox-backup ] || [ -d /etc/pmg ]; then action="dist-upgrade"; fi
+    apt-get -o DPkg::Lock::Timeout=300 -o APT::Update::Error-Mode=any update &&
+    apt-get -y -o DPkg::Lock::Timeout=300 -o Dpkg::Use-Pty=0 \
+        -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold $action
+elif command -v apk >/dev/null 2>&1; then
+    apk update && apk upgrade
+elif command -v dnf >/dev/null 2>&1; then
+    dnf -y upgrade
+else
+    exit 90
 fi
-log "Version du système : $OS_VERSION"
+rc=$?
+if [ -e /var/run/reboot-required ]; then echo "@@REBOOT@@"; fi
+exit $rc
+} </dev/null
+GUEST
+)
 
-# === MISE À JOUR DU NŒUD PROXMOX ===
-log "Mise à jour du nœud Proxmox..."
-DEBIAN_FRONTEND=noninteractive apt update -o=Dpkg::Use-Pty=0 && DEBIAN_FRONTEND=noninteractive apt upgrade -y -o=Dpkg::Use-Pty=0 -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold" >> "$LOGFILE" 2>&1
-log "Mise à jour du nœud terminée."
+# Exploite le code retour et la sortie d'une mise à jour d'invité
+guest_result() {
+    local name=$1 rc=$2 out=$3
+    cat "$out" >> "$LOGFILE"
+    case $rc in
+        0)  ok "$name" ;;
+        90) skip "$name" "gestionnaire de paquets non géré" ;;
+        *)  fail "$name" "code $rc" ;;
+    esac
+    if grep -q '^@@REBOOT@@' "$out"; then REBOOT+=("$name"); fi
+}
 
-# === CONTENEURS LXC ===
-UPDATED=0
-IGNORED=0
-SKIPPED=0
+# === NŒUD ===
+update_node() {
+    local name running newest
+    name="Nœud $(hostname -s)"
+    if [[ $UPDATE_NODE != yes ]]; then skip "$name" "désactivé (UPDATE_NODE)"; return; fi
+    if [[ $MODE == dry ]]; then log "SIMUL   $name serait mis à jour"; return; fi
 
-for CTID in $(pct list | awk 'NR>1 {print $1}'); do
-    if [[ " ${IGNORED_CONTAINERS[@]} " =~ " ${CTID} " ]]; then
-        log "Conteneur $CTID ignoré."
-        ((IGNORED++))
-        continue
+    log "Mise à jour : $name"
+    # dist-upgrade est requis sur Proxmox VE, jamais "upgrade"
+    if DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 \
+            -o APT::Update::Error-Mode=any update </dev/null >> "$LOGFILE" 2>&1 &&
+       DEBIAN_FRONTEND=noninteractive apt-get -y -o DPkg::Lock::Timeout=300 -o Dpkg::Use-Pty=0 \
+            -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold \
+            dist-upgrade </dev/null >> "$LOGFILE" 2>&1
+    then ok "$name"
+    else fail "$name" "apt a échoué"
     fi
 
-    if pct status "$CTID" | grep -q "running"; then
-        log "Mise à jour du conteneur $CTID..."
-        pct exec "$CTID" -- bash -c "DEBIAN_FRONTEND=noninteractive apt update -o=Dpkg::Use-Pty=0 && DEBIAN_FRONTEND=noninteractive apt upgrade -y -o=Dpkg::Use-Pty=0 -o Dpkg::Options::='--force-confdef' -o Dpkg::Options::='--force-confold'" >> "$LOGFILE" 2>&1
-        log "Conteneur $CTID mis à jour."
-        ((UPDATED++))
-    else
-        log "Conteneur $CTID non démarré. Ignoré."
-        ((SKIPPED++))
+    running=$(uname -r)
+    newest=$(find /boot -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' 2>/dev/null |
+             sed 's/^vmlinuz-//' | sort -V | tail -n 1)
+    if [[ -n $newest && $newest != "$running" ]]; then
+        REBOOT+=("$name (noyau $running, installé $newest)")
     fi
-done
+}
 
-# === MISE À JOUR DES VMs ===
-VM_UPDATED=0
-for VMID in $(qm list | awk 'NR>1 {print $1}'); do
-    log "Simulation de mise à jour pour la VM $VMID..."
-    ((VM_UPDATED++))
-done
+# === CONTENEURS ===
+update_containers() {
+    local list ctid name rc
+    if ! list=$(pct list 2>>"$LOGFILE"); then fail "Conteneurs" "pct list a échoué"; return; fi
+    for ctid in $(awk 'NR>1 {print $1}' <<< "$list"); do
+        name="CT $ctid"
+        if in_list "$ctid" "${IGNORED_CONTAINERS[@]}"; then skip "$name" "exclu"; continue; fi
+        if [[ $(pct status "$ctid" 2>>"$LOGFILE") != *running* ]]; then skip "$name" "arrêté"; continue; fi
+        if [[ $MODE == dry ]]; then log "SIMUL   $name serait mis à jour"; continue; fi
+        log "Mise à jour : $name"
+        pct exec "$ctid" -- sh -c "$GUEST_SCRIPT" > "$TMP/out" 2>&1 </dev/null
+        rc=$?
+        guest_result "$name" "$rc" "$TMP/out"
+    done
+}
 
-# === RÉSUMÉ ===
-SUMMARY="Résumé de la mise à jour Proxmox :
-- Version OS : $OS_VERSION
-- Conteneurs mis à jour : $UPDATED
-- Conteneurs ignorés : $IGNORED
-- Conteneurs non démarrés : $SKIPPED
-- VMs mises à jour (simulation) : $VM_UPDATED"
+# === VMs ===
+vm_ip() {
+    qm guest cmd "$1" network-get-interfaces 2>/dev/null | jq -r '
+        [ .[] | select(.name | test("^(lo|docker|br-|veth|virbr|tun|wg|tailscale)") | not)
+          | ."ip-addresses"[]? | select(."ip-address-type" == "ipv4") | ."ip-address"
+          | select(test("^(127|169\\.254)\\.") | not) ] | first // empty' 2>/dev/null
+}
 
-log "$SUMMARY"
+update_vms() {
+    local list vmid name ip rc remote ostype ssh_cmd
+    [[ $UPDATE_VMS == yes ]] || { log "VMs : désactivé (UPDATE_VMS)"; return; }
+    command -v jq >/dev/null || { fail "VMs" "jq n'est pas installé"; return; }
+    [[ -r $VM_SSH_KEY ]] || { fail "VMs" "clé SSH introuvable : $VM_SSH_KEY"; return; }
+    if ! list=$(qm list 2>>"$LOGFILE"); then fail "VMs" "qm list a échoué"; return; fi
 
-# === ENVOI EMAIL ===
-MAILX_COMMAND=$(command -v s-nail)
-if [ -n "$MAILX_COMMAND" ]; then
-    echo "$SUMMARY" | $MAILX_COMMAND -v -s "Rapport de mise à jour Proxmox"         -S smtp="smtp://$SMTP_SERVER:$SMTP_PORT"         -S smtp-use-starttls         -S smtp-auth=login         -S smtp-auth-user="$SMTP_USER"         -S smtp-auth-password="$SMTP_PASS"         -S from="$EMAIL_FROM"         -a "$LOGFILE"         "$EMAIL_TO"
-    log "Email envoyé avec le log en pièce jointe."
-else
-    log "s-nail non installé. Email non envoyé."
+    remote="sh -s"
+    [[ $VM_SSH_USER == root ]] || remote="sudo -n sh -s"
+
+    for vmid in $(awk 'NR>1 {print $1}' <<< "$list"); do
+        name="VM $vmid"
+        if in_list "$vmid" "${IGNORED_VMS[@]}"; then skip "$name" "exclue"; continue; fi
+        if [[ $(qm status "$vmid" 2>>"$LOGFILE") != *running* ]]; then skip "$name" "arrêtée"; continue; fi
+        ostype=$(qm config "$vmid" 2>>"$LOGFILE" | awk '/^ostype:/ {print $2}')
+        if [[ $ostype == w* ]]; then skip "$name" "Windows"; continue; fi
+        ip=$(vm_ip "$vmid")
+        if [[ -z $ip ]]; then skip "$name" "IP inconnue (agent QEMU absent ?)"; continue; fi
+
+        # HostKeyAlias : la clé d'hôte est liée au VMID, pas à une IP qui peut changer
+        ssh_cmd=(ssh -i "$VM_SSH_KEY" -p "$VM_SSH_PORT" -o BatchMode=yes -o ConnectTimeout=10
+                 -o ServerAliveInterval=30 -o ServerAliveCountMax=10
+                 -o StrictHostKeyChecking=accept-new -o HostKeyAlias="pve-vm-$vmid"
+                 "$VM_SSH_USER@$ip")
+
+        if ! "${ssh_cmd[@]}" "${remote/sh -s/true}" </dev/null >> "$LOGFILE" 2>&1; then
+            fail "$name" "SSH ou sudo refusé ($VM_SSH_USER@$ip)"; continue
+        fi
+        if [[ $MODE == dry ]]; then log "SIMUL   $name ($ip) serait mise à jour, SSH OK"; continue; fi
+
+        log "Mise à jour : $name ($ip)"
+        "${ssh_cmd[@]}" "$remote" <<< "$GUEST_SCRIPT" > "$TMP/out" 2>&1
+        rc=$?
+        guest_result "$name" "$rc" "$TMP/out"
+    done
+}
+
+# === NOTIFICATIONS ===
+# Les secrets passent par stdin (curl -K -) : ils n'apparaissent pas dans "ps"
+curl_quote() { local s=${1//\\/\\\\}; printf '"%s"' "${s//\"/\\\"}"; }
+
+send_email() {
+    local subject=$1 scheme="smtp" to rcpt=()
+    [[ -n $SMTP_SERVER && -n $EMAIL_TO ]] || { log "Email non configuré."; return 0; }
+    [[ $SMTP_PORT == 465 ]] && scheme="smtps"
+    for to in ${EMAIL_TO//,/ }; do rcpt+=(--mail-rcpt "$to"); done
+    if printf 'user = %s\n' "$(curl_quote "$SMTP_USER:$SMTP_PASS")" |
+        curl -sS -K - --max-time 60 --ssl-reqd --url "$scheme://$SMTP_SERVER:$SMTP_PORT" \
+            --mail-from "${EMAIL_FROM:-$SMTP_USER}" "${rcpt[@]}" \
+            -H "From: ${EMAIL_FROM:-$SMTP_USER}" -H "To: $EMAIL_TO" \
+            -H "Date: $(LC_ALL=C date -R)" \
+            -H "Subject: =?UTF-8?B?$(printf '%s' "$subject" | base64 -w0)?=" \
+            -F "=<$TMP/summary;type=text/plain; charset=utf-8;encoder=base64" \
+            -F "log=@$LOGFILE;type=text/plain; charset=utf-8;encoder=base64" >> "$LOGFILE" 2>&1
+    then log "Email envoyé."
+    else log "ÉCHEC de l'envoi de l'email."; return 1
+    fi
+}
+
+send_telegram() {
+    [[ -n $TELEGRAM_TOKEN && -n $TELEGRAM_CHAT_ID ]] || { log "Telegram non configuré."; return 0; }
+    # Un message Telegram est limité à 4096 caractères
+    local text; text=$(<"$TMP/summary"); printf '%s' "${text:0:3500}" > "$TMP/telegram"
+    if printf 'url = %s\n' "$(curl_quote "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage")" |
+        curl -sS -K - --max-time 30 --fail -o /dev/null \
+            --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" \
+            --data-urlencode "text@$TMP/telegram" >> "$LOGFILE" 2>&1
+    then log "Notification Telegram envoyée."
+    else log "ÉCHEC de l'envoi Telegram."; return 1
+    fi
+}
+
+section() {
+    local title=$1; shift
+    [[ $# -gt 0 ]] || return 0
+    printf '\n%s (%d) :\n' "$title" "$#"
+    printf -- '- %s\n' "$@"
+}
+
+# === EXÉCUTION ===
+if [[ $MODE == notif ]]; then
+    echo "Test de notification depuis $(hostname -s)." > "$TMP/summary"
+    log "Test des notifications."
+    rc=0; send_email "Test update-proxmox" || rc=1; send_telegram || rc=1
+    exit $rc
 fi
 
-# === TELEGRAM ===
-if [[ -n "$TELEGRAM_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then
-    curl -s -X POST "https://api.telegram.org/bot$TELEGRAM_TOKEN/sendMessage"         -d chat_id="$TELEGRAM_CHAT_ID"         -d text="$(echo "$SUMMARY" | sed 's/\n/\n/g')"
-    log "Notification Telegram envoyée."
-else
-    log "Token ou Chat ID Telegram non défini. Aucune notification envoyée."
-fi
+log "Début ($(. /etc/os-release; echo "$PRETTY_NAME"))"
+update_node
+update_containers
+update_vms
 
-log "Fin des mises à jour."
+STATUS="OK"; [[ ${#FAILED[@]} -eq 0 ]] || STATUS="ÉCHEC"
+{
+    echo "Mise à jour Proxmox $(hostname -s) : $STATUS"
+    section "Échecs" "${FAILED[@]}"
+    section "Redémarrage nécessaire" "${REBOOT[@]}"
+    section "Mis à jour" "${OK[@]}"
+    section "Ignorés" "${SKIPPED[@]}"
+} > "$TMP/summary"
+tee -a "$LOGFILE" < "$TMP/summary"
+
+RC=0; [[ $STATUS == OK ]] || RC=1
+if [[ $MODE == dry ]]; then
+    log "Simulation terminée : rien n'a été modifié, aucune notification envoyée."
+    exit $RC
+fi
+send_email "Proxmox $(hostname -s) : mise à jour $STATUS" || RC=1
+send_telegram || RC=1
+log "Fin (code $RC)."
+exit $RC

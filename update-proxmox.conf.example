@@ -1,0 +1,28 @@
+# À copier dans /etc/update-proxmox.conf (root, chmod 600).
+# Ne jamais publier le fichier rempli sur GitHub.
+# Garder les apostrophes autour des mots de passe : $ et " restent alors intacts.
+
+UPDATE_NODE="yes"
+IGNORED_CONTAINERS=(210 105 108)
+
+# VMs Linux, par clé SSH. Les VMs Windows sont ignorées automatiquement.
+UPDATE_VMS="no"
+IGNORED_VMS=()                 # ex. Home Assistant OS, pfSense/OPNsense
+VM_SSH_USER="root"             # sinon un utilisateur avec sudo sans mot de passe
+VM_SSH_PORT=22
+VM_SSH_KEY="/root/.ssh/id_ed25519"
+
+LOG_DIR="/var/log/proxmox-update"
+LOG_RETENTION_DAYS=30
+
+# Email : laisser SMTP_SERVER vide pour désactiver
+SMTP_SERVER=''
+SMTP_PORT=587
+SMTP_USER='votre.email@gmail.com'
+SMTP_PASS='mot_de_passe_application'
+EMAIL_FROM='votre.email@gmail.com'
+EMAIL_TO='votre.email@gmail.com'
+
+# Telegram : laisser vide pour désactiver
+TELEGRAM_TOKEN=''
+TELEGRAM_CHAT_ID=''
